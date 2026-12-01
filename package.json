@@ -45,12 +45,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/nicholasoxford/wuher.git"
+    "url": "git+https://github.com/orchestra-code/wuher.git"
   },
   "bugs": {
-    "url": "https://github.com/nicholasoxford/wuher/issues"
+    "url": "https://github.com/orchestra-code/wuher/issues"
   },
-  "homepage": "https://github.com/nicholasoxford/wuher#readme",
+  "homepage": "https://github.com/orchestra-code/wuher#readme",
   "devDependencies": {
     "@changesets/cli": "^2.29.8",
     "tsup": "^8.0.0",
