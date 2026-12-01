@@ -586,6 +586,143 @@ Disallow: /admin/ # admin area
 });
 
 // ============================================================================
+// RFC 9309 group merging
+// ============================================================================
+
+// Shape seen in the wild: a Cloudflare-managed section that disallows AI
+// crawlers, then a site-owner section further down that re-allows some of
+// them. Each crawler's groups must be combined; Allow wins a tie.
+const ROBOTS_CLOUDFLARE_THEN_ALLOW = `
+User-agent: *
+Content-Signal: search=yes,ai-train=no,use=reference
+Allow: /
+
+# BEGIN Cloudflare Managed content
+User-agent: Amazonbot
+Disallow: /
+
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: GPTBot
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /
+
+User-agent: Claude-Web
+Disallow: /
+# END Cloudflare Managed Content
+
+User-agent: *
+Crawl-delay: 10
+Disallow: /wp-admin/
+Allow: /wp-admin/admin-ajax.php
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-Web
+Allow: /
+`;
+
+describe("RFC 9309 group merging", () => {
+  it("does not report a bot whose later group allows what an earlier group disallowed", () => {
+    const blocks = parseRobotsTxt(ROBOTS_CLOUDFLARE_THEN_ALLOW);
+    const matches = findBlockedBots(blocks, [
+      { name: "GPTBot", patterns: ["gptbot"] },
+      { name: "ClaudeBot", patterns: ["claudebot"] },
+      { name: "Claude User", patterns: ["claude-user", "claude-web"] },
+    ]);
+    expect(matches).toEqual([]);
+  });
+
+  it("still reports a bot that is only disallowed", () => {
+    const blocks = parseRobotsTxt(ROBOTS_CLOUDFLARE_THEN_ALLOW);
+    const matches = findBlockedBots(blocks, [
+      { name: "Amazonbot", patterns: ["amazonbot"] },
+      { name: "Anthropic AI", patterns: ["anthropic-ai"] },
+    ]);
+    expect(matches.map((m) => m.name)).toEqual(["Amazonbot", "Anthropic AI"]);
+    expect(matches[0].disallowRules).toEqual(["/"]);
+  });
+
+  it("reports a bot blocked under any one of its tokens", () => {
+    const blocks = parseRobotsTxt(ROBOTS_CLOUDFLARE_THEN_ALLOW);
+    const matches = findBlockedBots(blocks, [
+      { name: "Claude User", patterns: ["claude-web", "anthropic-ai"] },
+    ]);
+    expect(matches).toHaveLength(1);
+    expect(matches[0].userAgent).toBe("anthropic-ai");
+  });
+
+  it("keeps the block when the later Allow is narrower than the Disallow", () => {
+    const robots = `
+User-agent: GPTBot
+Disallow: /
+
+User-agent: GPTBot
+Allow: /blog/
+`;
+    const matches = findBlockedBots(parseRobotsTxt(robots), [
+      { name: "GPTBot", patterns: ["gptbot"] },
+    ]);
+    expect(matches.map((m) => m.name)).toEqual(["GPTBot"]);
+  });
+
+  it("classifies the Cloudflare-then-allow file as yellow, not red", () => {
+    const result = analyze(ROBOTS_CLOUDFLARE_THEN_ALLOW, {
+      redPatterns: [
+        { name: "Claude User", patterns: ["claude-user", "claude-web"] },
+        { name: "ChatGPT-User", patterns: ["chatgpt-user"] },
+      ],
+      yellowPatterns: [
+        { name: "GPTBot", patterns: ["gptbot"] },
+        { name: "Amazonbot", patterns: ["amazonbot"] },
+      ],
+    });
+    expect(result.redMatches).toEqual([]);
+    expect(result.yellowMatches.map((m) => m.name)).toEqual(["Amazonbot"]);
+    expect(result.classification).toBe("yellow");
+    expect(result.hasWildcardDisallow).toBe(false);
+  });
+
+  it("combines wildcard groups before flagging a wildcard disallow", () => {
+    const robots = `
+User-agent: *
+Disallow: /
+
+User-agent: *
+Allow: /
+`;
+    expect(hasWildcardDisallow(parseRobotsTxt(robots))).toBe(false);
+    expect(hasWildcardDisallow(parseRobotsTxt(ROBOTS_BLOCK_ALL))).toBe(true);
+  });
+
+  it("isAllowed uses a crawler's own groups instead of the wildcard groups", () => {
+    expect(isAllowed(ROBOTS_CLOUDFLARE_THEN_ALLOW, "Amazonbot", "/")).toBe(false);
+    expect(isAllowed(ROBOTS_CLOUDFLARE_THEN_ALLOW, "ClaudeBot", "/")).toBe(true);
+    expect(isAllowed(ROBOTS_CLOUDFLARE_THEN_ALLOW, "Claude-User", "/")).toBe(true);
+    // Wildcard-only rules apply to a crawler no group names.
+    expect(isAllowed(ROBOTS_CLOUDFLARE_THEN_ALLOW, "Claude-User", "/wp-admin/")).toBe(false);
+    // A crawler's own group replaces the wildcard rules entirely.
+    expect(isAllowed(ROBOTS_CLOUDFLARE_THEN_ALLOW, "ClaudeBot", "/wp-admin/")).toBe(true);
+  });
+
+  it("isAllowed lets Allow win a tie with Disallow regardless of order", () => {
+    const robots = `
+User-agent: Spyglasses
+Disallow: /
+Allow: /
+`;
+    expect(isAllowed(robots, "Spyglasses", "/")).toBe(true);
+  });
+});
+
+// ============================================================================
 // extractSitemaps Tests
 // ============================================================================
 

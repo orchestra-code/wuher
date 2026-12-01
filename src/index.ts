@@ -451,14 +451,61 @@ export function parseRobotsTxt(robotsTxt: string): ParsedUserAgentBlock[] {
  * @returns true if wildcard disallow exists
  */
 export function hasWildcardDisallow(blocks: ParsedUserAgentBlock[]): boolean {
-  for (const block of blocks) {
-    if (block.userAgents.includes("*")) {
-      if (block.disallowRules.includes("/")) {
-        return true;
-      }
-    }
+  // RFC 9309 §2.2.1: every group naming the same user-agent (here "*") is
+  // combined, so an `Allow: /` in a later `*` group cancels `Disallow: /`.
+  const rules = mergeGroupRules(
+    blocks.filter((block) => block.userAgents.includes("*"))
+  );
+  return rules.disallow.includes("/") && evaluatePath(rules, "/") === "disallow";
+}
+
+/**
+ * Allow and Disallow rules combined from one or more groups.
+ */
+interface MergedRules {
+  allow: string[];
+  disallow: string[];
+}
+
+/**
+ * Combine the rules of every group that applies to one crawler.
+ * RFC 9309 §2.2.1: "If there is more than one group matching the user-agent,
+ * the matching groups' rules MUST be combined into one group".
+ */
+function mergeGroupRules(groups: ParsedUserAgentBlock[]): MergedRules {
+  const allow: string[] = [];
+  const disallow: string[] = [];
+  for (const group of groups) {
+    allow.push(...group.allowRules);
+    disallow.push(...group.disallowRules);
   }
-  return false;
+  return { allow, disallow };
+}
+
+/**
+ * Decide a path against combined rules. RFC 9309 §2.2.2: the most specific
+ * (longest) matching rule wins, and when an Allow and a Disallow rule are
+ * equally specific the Allow rule wins. Returns null when no rule matches
+ * (which means the path is allowed).
+ */
+function evaluatePath(
+  rules: MergedRules,
+  path: string
+): "allow" | "disallow" | null {
+  let best: { length: number; type: "allow" | "disallow" } | null = null;
+  const consider = (rule: string, type: "allow" | "disallow") => {
+    if (!pathMatches(path, rule)) return;
+    if (
+      !best ||
+      rule.length > best.length ||
+      (rule.length === best.length && type === "allow")
+    ) {
+      best = { length: rule.length, type };
+    }
+  };
+  for (const rule of rules.disallow) consider(rule, "disallow");
+  for (const rule of rules.allow) consider(rule, "allow");
+  return (best as { type: "allow" | "disallow" } | null)?.type ?? null;
 }
 
 /**
@@ -503,38 +550,68 @@ export function findBlockedBots(
 ): MatchedBot[] {
   const matches: MatchedBot[] = [];
 
+  // Every distinct user-agent named in the file, in order of first appearance.
+  // Each one is a separate crawler identity whose groups are combined before
+  // its rules are judged (RFC 9309 §2.2.1), so a `Disallow: /` group followed
+  // later by an `Allow: /` group for the same crawler is not a block.
+  const userAgents: string[] = [];
   for (const block of blocks) {
-    // Check if this block has significant disallow rules
-    if (!hasSignificantDisallow(block.disallowRules, significantPaths)) {
-      continue;
+    for (const ua of block.userAgents) {
+      if (ua !== "*" && !userAgents.includes(ua)) userAgents.push(ua);
     }
+  }
 
-    // Check each user-agent in the block against our patterns
-    for (const userAgent of block.userAgents) {
-      for (const botPattern of patterns) {
-        for (const pattern of botPattern.patterns) {
-          const patternLower = pattern.toLowerCase();
+  for (const botPattern of patterns) {
+    let matched: MatchedBot | null = null;
+    for (const userAgent of userAgents) {
+      // Match if user-agent equals or contains the pattern
+      const pattern = botPattern.patterns.find((p) => {
+        const patternLower = p.toLowerCase();
+        return userAgent === patternLower || userAgent.includes(patternLower);
+      });
+      if (!pattern) continue;
 
-          // Match if user-agent equals or contains the pattern
-          if (userAgent === patternLower || userAgent.includes(patternLower)) {
-            // Avoid duplicates
-            if (!matches.some((m) => m.name === botPattern.name)) {
-              matches.push({
-                name: botPattern.name,
-                pattern: pattern,
-                userAgent: userAgent,
-                disallowRules: block.disallowRules,
-                metadata: botPattern.metadata,
-              });
-            }
-            break;
-          }
-        }
-      }
+      const rules = mergeGroupRules(
+        blocks.filter((block) => block.userAgents.includes(userAgent))
+      );
+      if (!isEffectivelyBlocked(rules, significantPaths)) continue;
+
+      matched = {
+        name: botPattern.name,
+        pattern,
+        userAgent,
+        disallowRules: rules.disallow,
+        metadata: botPattern.metadata,
+      };
+      break;
+    }
+    if (matched && !matches.some((m) => m.name === matched.name)) {
+      matches.push(matched);
     }
   }
 
   return matches;
+}
+
+/**
+ * Whether combined rules block a crawler: there is a significant Disallow
+ * rule, and an Allow rule doesn't override it for that same path.
+ */
+function isEffectivelyBlocked(
+  rules: MergedRules,
+  significantPaths: string[] | null
+): boolean {
+  if (!hasSignificantDisallow(rules.disallow, significantPaths)) return false;
+  if (significantPaths === null) {
+    // Any disallow counts: blocked if at least one isn't overridden by an Allow.
+    return rules.disallow.some(
+      (rule) => evaluatePath(rules, rule) === "disallow"
+    );
+  }
+  return significantPaths.some(
+    (path) =>
+      rules.disallow.includes(path) && evaluatePath(rules, path) === "disallow"
+  );
 }
 
 /**
@@ -729,48 +806,23 @@ export function isAllowed(
   const blocks = parseRobotsTxt(robotsTxt);
   const userAgentLower = userAgent.toLowerCase();
 
-  // Collect applicable rules
-  const rules: Array<{ type: "allow" | "disallow"; path: string }> = [];
-
-  for (const block of blocks) {
-    // Check if this block applies to the user-agent
-    const applies = block.userAgents.some(
+  // RFC 9309 §2.2.1: a crawler obeys the groups that name it, combined. The
+  // `*` groups apply only when no group names it.
+  const specific = blocks.filter((block) =>
+    block.userAgents.some(
       (ua) =>
-        ua === "*" || ua === userAgentLower || userAgentLower.includes(ua)
-    );
+        ua !== "*" &&
+        ua !== "" &&
+        (ua === userAgentLower || userAgentLower.includes(ua))
+    )
+  );
+  const groups =
+    specific.length > 0
+      ? specific
+      : blocks.filter((block) => block.userAgents.includes("*"));
 
-    if (applies) {
-      for (const allowPath of block.allowRules) {
-        rules.push({ type: "allow", path: allowPath });
-      }
-      for (const disallowPath of block.disallowRules) {
-        rules.push({ type: "disallow", path: disallowPath });
-      }
-    }
-  }
-
-  // No rules = allowed
-  if (rules.length === 0) {
-    return true;
-  }
-
-  // Find the most specific matching rule
-  let longestMatch = "";
-  let matchType: "allow" | "disallow" | null = null;
-
-  for (const rule of rules) {
-    if (pathMatches(path, rule.path) && rule.path.length > longestMatch.length) {
-      longestMatch = rule.path;
-      matchType = rule.type;
-    }
-  }
-
-  // Allow wins for equal-length matches, and no match = allowed
-  if (matchType === "disallow") {
-    return false;
-  }
-
-  return true;
+  // Longest match wins, Allow wins ties, no match = allowed.
+  return evaluatePath(mergeGroupRules(groups), path) !== "disallow";
 }
 
 /**
